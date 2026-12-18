@@ -5,6 +5,62 @@
 
 #include <LinearMath/btQuickprof.h>
 
+
+#include <tbb/task_arena.h>
+#include <thread>
+#include <mutex>
+
+// Modhold Core F2165 (18 Dec 2026): LOGGING ONLY. Five players' games froze with the main thread inside m_tasks.wait() in
+// ProcessEvent(FrameSyncEvent) while every TBB worker slept. These counters and the watcher change no behaviour; they say whether
+// the never-ending wait has a physics step that was queued and never started (a lost task) or one that started and never finished.
+namespace hdt::hangdiag
+{
+	std::atomic<std::uint64_t> runs{ 0 }, entered{ 0 }, left{ 0 }, exceptions{ 0 };
+	std::atomic<std::uint32_t> runTid{ 0 };
+	std::atomic<int> runArena{ -2 };
+	std::atomic<bool> runSuspended{ false }, runLoading{ false };
+	std::atomic<std::int64_t> waitStart{ 0 };  // QPC ticks of the FrameSync wait in progress, 0 = none
+	std::atomic<std::uint32_t> waitTid{ 0 };
+	std::atomic<int> waitArena{ -2 };
+	std::atomic<std::uint64_t> waitRuns{ 0 }, waitEntered{ 0 }, waitLeft{ 0 };
+	std::atomic<bool> waitSuspended{ false }, waitLoading{ false }, reported{ false };
+	std::once_flag watcherOnce;
+
+	static std::int64_t now()
+	{
+		LARGE_INTEGER t;
+		QueryPerformanceCounter(&t);
+		return t.QuadPart;
+	}
+	static double seconds(std::int64_t ticks)
+	{
+		LARGE_INTEGER f;
+		QueryPerformanceFrequency(&f);
+		return static_cast<double>(ticks) / static_cast<double>(f.QuadPart);
+	}
+	static void startWatcher()
+	{
+		// one thread, asleep except once a second; it writes only when a FrameSync wait has lasted 10 s (the game is then frozen)
+		std::call_once(watcherOnce, [] {
+			std::thread([] {
+				for (;;) {
+					Sleep(1000);
+					const auto s = waitStart.load();
+					if (!s || reported.load() || seconds(now() - s) < 10.0)
+						continue;
+					reported = true;
+					logger::critical(
+						"[F2165 hang] FrameSync wait running {:.0f}s on thread {} (arena slot {}): at wait runs={} entered={} left={}; now runs={} entered={} left={} exceptions={}; last run() on thread {} (arena slot {}), suspended={} loading={}; at wait suspended={} loading={}",
+						seconds(now() - s), waitTid.load(), waitArena.load(), waitRuns.load(), waitEntered.load(), waitLeft.load(),
+						runs.load(), entered.load(), left.load(), exceptions.load(), runTid.load(), runArena.load(), runSuspended.load(),
+						runLoading.load(), waitSuspended.load(), waitLoading.load());
+					spdlog::default_logger()->flush();
+				}
+			}).detach();
+		});
+	}
+}
+
 namespace hdt
 {
 	static const float* timeStamp = (float*)0x12E355C;
@@ -126,7 +182,32 @@ namespace hdt
 
 				m_resetPc -= m_resetPc > 0;
 
-				m_tasks.run([this, interval, tick, remainingTimeStep] { doUpdate2ndStep(interval, tick, remainingTimeStep); });
+				hangdiag::startWatcher();
+				hangdiag::runs++;
+				hangdiag::runTid = GetCurrentThreadId();
+				hangdiag::runArena = tbb::this_task_arena::current_thread_index();
+				hangdiag::runSuspended = m_suspended.load();
+				hangdiag::runLoading = m_loading.load();
+				m_tasks.run([this, interval, tick, remainingTimeStep] {
+					hangdiag::entered++;
+					struct Leave
+					{
+						~Leave() { hangdiag::left++; }
+					} leave;
+					try {
+						doUpdate2ndStep(interval, tick, remainingTimeStep);
+					} catch (const std::exception& ex) {
+						hangdiag::exceptions++;
+						logger::critical("[F2165] exception left the physics step: {}", ex.what());
+						spdlog::default_logger()->flush();
+						throw;
+					} catch (...) {
+						hangdiag::exceptions++;
+						logger::critical("[F2165] unknown exception left the physics step");
+						spdlog::default_logger()->flush();
+						throw;
+					}
+				});
 			}
 		}
 	}
@@ -171,6 +252,30 @@ namespace hdt
 		}
 
 		physicsprofiler::advanceFrame();
+	}
+
+
+	void SkyrimPhysicsWorld::frameSyncWait()
+	{
+		// F2165 logging only: the same m_tasks.wait() as before, with a snapshot for the watcher and a line if it took over 2 s
+		hangdiag::waitTid = GetCurrentThreadId();
+		hangdiag::waitArena = tbb::this_task_arena::current_thread_index();
+		hangdiag::waitRuns = hangdiag::runs.load();
+		hangdiag::waitEntered = hangdiag::entered.load();
+		hangdiag::waitLeft = hangdiag::left.load();
+		hangdiag::waitSuspended = m_suspended.load();
+		hangdiag::waitLoading = m_loading.load();
+		const auto t0 = hangdiag::now();
+		hangdiag::waitStart = t0;
+		m_tasks.wait();
+		hangdiag::waitStart = 0;
+		const auto took = hangdiag::seconds(hangdiag::now() - t0);
+		if (took > 2.0 || hangdiag::reported.load()) {
+			logger::warn("[F2165] FrameSync wait returned after {:.1f}s: runs={} entered={} left={} exceptions={}", took,
+				hangdiag::runs.load(), hangdiag::entered.load(), hangdiag::left.load(), hangdiag::exceptions.load());
+			spdlog::default_logger()->flush();
+			hangdiag::reported = false;
+		}
 	}
 
 	std::unique_lock<std::mutex> SkyrimPhysicsWorld::lockSimulation()
@@ -372,7 +477,7 @@ namespace hdt
 			QueryPerformanceCounter(&ticks);
 			int64_t t0 = ticks.QuadPart;
 
-			m_tasks.wait();
+			frameSyncWait();
 
 			QueryPerformanceCounter(&ticks);
 			int64_t t1 = ticks.QuadPart;
@@ -423,7 +528,7 @@ namespace hdt
 				avgHiddenTime,
 				avgTotalCpuWork);
 		} else {
-			m_tasks.wait();
+			frameSyncWait();
 			if (m_pendingTransformUpdate) {
 				std::lock_guard<decltype(m_lock)> l(m_lock);
 				writeTransform();
