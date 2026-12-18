@@ -56,7 +56,7 @@ namespace hdt
 		// This is used for when you want to mutate some physics objects without causing problems
 		// Bullet is VERY sensitive to changes during simulation!
 		std::unique_lock<std::mutex> lockSimulation();
-		void frameSyncWait();  // Modhold Core F2165: logging-only wrapper around m_tasks.wait() for FrameSync
+		void frameSyncWait();  // Modhold Core F2165: logging-only wrapper around m_tasks.wait() for FrameSync (no behaviour change)
 
 		btVector3 applyTranslationOffset();
 		void restoreTranslationOffset(const btVector3&);
