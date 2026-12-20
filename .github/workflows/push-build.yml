@@ -1,0 +1,66 @@
+# Builds the AVX plugin when a "*-ci" branch is pushed and puts the DLL, its PDB and the logs on the branch "<branch>-out".
+name: Build on push
+on:
+  push:
+    branches: ["**-ci"]
+permissions:
+  contents: read
+concurrency:
+  group: push-build-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: windows-2022
+    permissions:
+      contents: write
+    env:
+      PRESET: vs2022-windows-avx
+    steps:
+      - name: Checkout the repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - name: Restore vcpkg binary cache
+        uses: actions/cache@v4
+        with:
+          path: ~\AppData\Local\vcpkg\archives
+          key: vcpkg-push-avx-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'cmake/ports/**', 'cmake/triplets/**') }}
+      - name: Configure and build
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force out/result | Out-Null
+          New-Item -ItemType Directory -Force "$env:LOCALAPPDATA\vcpkg\archives" | Out-Null
+          New-Item -ItemType Directory -Force "out/build/$env:PRESET/plugins/SKSE/Plugins" | Out-Null
+          $env:VCPKG_BINARY_SOURCES = "clear;files,$env:LOCALAPPDATA\vcpkg\archives,readwrite"
+          $sha = git rev-parse --short HEAD
+          cmake --preset $env:PRESET `
+            -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" `
+            -DVCPKG_MANIFEST_MODE=ON `
+            -DCompiledPluginsPath="${{ github.workspace }}/out/build/$env:PRESET/plugins" `
+            -DPROJECT_BUILD_INFO="modhold-settle-1.2.0-fix435-$sha" `
+            -DBUILD_VALIDATOR_TESTS=ON 2>&1 | Tee-Object out/result/configure.log
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          cmake --build "out/build/$env:PRESET" --config Release 2>&1 | Tee-Object out/result/build.log
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          ctest --test-dir "out/build/$env:PRESET" -C Release --output-on-failure 2>&1 | Tee-Object out/result/tests.log
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+      - name: Hand back the result
+        if: always()
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RESULT: ${{ job.status }}
+        run: |
+          mkdir -p out/result; cd out/result
+          echo "$RESULT $GITHUB_SHA run $GITHUB_RUN_ID" > result.txt
+          P="../build/$PRESET/plugins/SKSE/Plugins"
+          if [ -f "$P/hdtsmp64.dll" ]; then
+            cp "$P/hdtsmp64.dll" "$P/hdtsmp64.pdb" .
+            sha256sum hdtsmp64.dll hdtsmp64.pdb >> result.txt
+            7z a -tzip -mx=9 hdtsmp64_avx.zip hdtsmp64.dll hdtsmp64.pdb > /dev/null
+            rm hdtsmp64.dll hdtsmp64.pdb
+          fi
+          git init -q -b out; git config user.name "github-actions[bot]"; git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A; git commit -q -m "Build result for $GITHUB_SHA"
+          git -c "http.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)" push -q -f "https://github.com/$GITHUB_REPOSITORY.git" "out:${GITHUB_REF_NAME}-out"
