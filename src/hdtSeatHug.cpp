@@ -29,13 +29,23 @@ namespace hdt::seathug
 			std::string report;
 		};
 
+		// A constraint only has raw pointers to its two bones, and the bones belong to the outfit's system. That system can go away
+		// before freeze() runs (clothes changed, actor or cell unloaded, outfit rebuilt), so the bones are kept alive here too
+		// (Modhold, 19 Dec 2026). The constraint is declared last, so it is released before its bones.
+		struct HugConstraint
+		{
+			RE::BSTSmartPointer<SkinnedMeshBone> boneA;
+			RE::BSTSmartPointer<SkinnedMeshBone> boneB;
+			RE::BSTSmartPointer<Generic6DofConstraint> constraint;
+		};
+
 		struct ActorState
 		{
 			bool on = false;
 			world::HugParams params;
 			std::unordered_set<std::string> skip;  // lower-case physics paths left alone (seat-swapped or ignored)
 			std::unordered_map<std::string, ItemResult> built;  // physics path -> last build result while on
-			std::vector<RE::BSTSmartPointer<Generic6DofConstraint>> constraints;  // hug constraints built while on
+			std::vector<HugConstraint> constraints;  // hug constraints built while on
 		};
 
 		std::mutex g_lock;
@@ -179,15 +189,17 @@ namespace hdt::seathug
 
 	void noteConstraint(std::uint32_t actorFormID, const RE::BSTSmartPointer<Generic6DofConstraint>& constraint)
 	{
+		if (!constraint)
+			return;
 		std::lock_guard l(g_lock);
 		auto it = g_actors.find(actorFormID);
 		if (it != g_actors.end() && it->second.on)
-			it->second.constraints.push_back(constraint);
+			it->second.constraints.push_back({ RE::BSTSmartPointer<SkinnedMeshBone>(constraint->m_boneA), RE::BSTSmartPointer<SkinnedMeshBone>(constraint->m_boneB), constraint });
 	}
 
 	std::uint32_t freeze(std::uint32_t actorFormID)
 	{
-		std::vector<RE::BSTSmartPointer<Generic6DofConstraint>> list;
+		std::vector<HugConstraint> list;
 		{
 			std::lock_guard l(g_lock);
 			auto it = g_actors.find(actorFormID);
@@ -200,7 +212,8 @@ namespace hdt::seathug
 			return 0;
 		auto simLock = world->lockSimulation();  // no physics step while frames change
 		std::uint32_t n = 0;
-		for (auto& c : list) {
+		for (auto& item : list) {
+			auto& c = item.constraint;
 			if (!c || !c->m_boneA || !c->m_boneB)
 				continue;
 			// Re-anchor at the current relative pose (cloth rig A vs leg rig B), then lock all six axes:

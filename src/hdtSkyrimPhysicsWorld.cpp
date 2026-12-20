@@ -280,7 +280,7 @@ namespace hdt
 
 	std::unique_lock<std::mutex> SkyrimPhysicsWorld::lockSimulation()
 	{
-		m_tasks.wait();
+		frameSyncWait();  // Modhold Core F2165: the same wait, with the log
 		return std::unique_lock(m_lock);
 	}
 
